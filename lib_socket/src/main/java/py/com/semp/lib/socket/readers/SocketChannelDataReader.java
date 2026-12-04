@@ -1,14 +1,13 @@
 package py.com.semp.lib.socket.readers;
 
 import java.io.IOException;
+import java.nio.channels.CancelledKeyException;
 import java.nio.channels.SelectableChannel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.SocketChannel;
 import java.time.Instant;
-import java.util.Collection;
 import java.util.Iterator;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -30,10 +29,21 @@ import py.com.semp.lib.utilidades.log.Logger;
 import py.com.semp.lib.utilidades.log.LoggerManager;
 import py.com.semp.lib.utilidades.utilities.Utilities;
 
+/**
+ * Lector de datos para uno o más {@link SocketChannelDriver}, basado en un {@link Selector}.
+ * <p>
+ * Desde 2.2.0 el lector sigue al <b>driver</b>, no al {@link SocketChannel}: cada canal se registra
+ * con el driver como attachment de su {@link SelectionKey}. Así, cuando el driver se reconecta
+ * ({@link SocketChannelDriver#requestReconnect()}) y cambia de socket, el lector pasa a leer del
+ * socket nuevo sin terminar su hilo. El hilo termina cuando no quedan drivers activos, es decir,
+ * cuando todos fueron desconectados con {@link SocketChannelDriver#disconnect()}, fallaron su
+ * conexión inicial o se llamó a {@link #stopReading()} / {@link #shutdown()}.
+ * </p>
+ */
 public class SocketChannelDataReader implements DataReader, ConnectionEventListener
 {
 	private Selector selector;
-	private Map<SocketChannel, SocketChannelDriver> channelMap = new ConcurrentHashMap<>();
+	private final Set<SocketChannelDriver> drivers = ConcurrentHashMap.newKeySet();
 	
 	private int pollDelayMS = Values.Utilities.Defaults.POLL_DELAY_MS;
 	private volatile boolean pauseReading = false;
@@ -69,9 +79,7 @@ public class SocketChannelDataReader implements DataReader, ConnectionEventListe
 		
 		this.threadNameUpdated.set(false);
 		
-		SocketChannel socketChannel = socketChannelDriver.getSocketChannel();
-		
-		this.channelMap.put(socketChannel, socketChannelDriver);
+		this.drivers.add(socketChannelDriver);
 	}
 	
 	/**
@@ -132,7 +140,7 @@ public class SocketChannelDataReader implements DataReader, ConnectionEventListe
 				return;
 			}
 			
-			if(this.channelMap.size() <= 0)
+			if(this.drivers.isEmpty())
 			{
 				this.stopReading();
 			}
@@ -204,16 +212,17 @@ public class SocketChannelDataReader implements DataReader, ConnectionEventListe
 				
 				SelectionKey key = iterator.next();
 				
-				if(key.isReadable())
+				try
 				{
-					try
+					if(key.isValid() && key.isReadable())
 					{
 						this.readKey(key);
 					}
-					catch(CommunicationException e)
-					{
-						LOGGER.debug(e);
-					}
+				}
+				catch(CommunicationException | CancelledKeyException e)
+				{
+					// CancelledKeyException: el driver cerró o reconectó el canal entre el select y la lectura.
+					LOGGER.debug(e);
 				}
 				
 				iterator.remove();
@@ -229,9 +238,18 @@ public class SocketChannelDataReader implements DataReader, ConnectionEventListe
 	{
 		byte[] data = new byte[] {};
 		
-		SelectableChannel socketChannel = key.channel();
+		Object attachment = key.attachment();
 		
-		SocketChannelDriver socketChannelDriver = this.channelMap.get(socketChannel);
+		if(!(attachment instanceof SocketChannelDriver))
+		{
+			key.cancel();
+			
+			return;
+		}
+		
+		SocketChannelDriver socketChannelDriver = (SocketChannelDriver)attachment;
+		
+		SelectableChannel socketChannel = key.channel();
 		
 		Integer readTimeoutMS = this.getConfiguration(socketChannelDriver, Values.VariableNames.READ_TIMEOUT_MS, Values.Defaults.READ_TIMEOUT_MS);
 		
@@ -241,7 +259,7 @@ public class SocketChannelDataReader implements DataReader, ConnectionEventListe
 		
 		do
 		{
-			if(this.shutdownCheck() || !socketChannelDriver.isConnected())
+			if(this.shutdownCheck() || !socketChannelDriver.isConnected() || socketChannelDriver.getSocketChannel() != socketChannel)
 			{
 				return;
 			}
@@ -265,7 +283,12 @@ public class SocketChannelDataReader implements DataReader, ConnectionEventListe
 			}
 			catch(CommunicationException e)
 			{
-				socketChannelDriver.disconnect();
+				// El extremo remoto cerró o la lectura falló: se cierra solo el socket. El driver sigue
+				// vivo para que un reintento (requestReconnect) abra una conexión nueva; el driver se
+				// termina recién con disconnect() o shutdown().
+				socketChannelDriver.closeConnection();
+				
+				return;
 			}
 			
 		}while(data.length == 0);
@@ -292,7 +315,7 @@ public class SocketChannelDataReader implements DataReader, ConnectionEventListe
 	{
 		try
 		{
-			for(SocketChannelDriver socketChannelDriver : this.channelMap.values())
+			for(SocketChannelDriver socketChannelDriver : this.drivers)
 			{
 				try
 				{
@@ -359,15 +382,13 @@ public class SocketChannelDataReader implements DataReader, ConnectionEventListe
 		threadName.append(currentThread.getId());
 		threadName.append("_");
 		
-		int numberConnections = this.channelMap.size();
+		int numberConnections = this.drivers.size();
 		
-		if(numberConnections == 1)
+		Iterator<SocketChannelDriver> iterator = this.drivers.iterator();
+		
+		if(numberConnections == 1 && iterator.hasNext())
 		{
-			Collection<SocketChannelDriver> values = channelMap.values();
-			
-			SocketChannelDriver socketChannelDriver = values.iterator().next();
-			
-			threadName.append(socketChannelDriver.getDynamicStringIdentifier());
+			threadName.append(iterator.next().getDynamicStringIdentifier());
 		}
 		else
 		{
@@ -436,7 +457,7 @@ public class SocketChannelDataReader implements DataReader, ConnectionEventListe
 			LOGGER.error(errorMessage, e);
 		}
 		
-		for(SocketChannelDriver socketChannelDriver : this.channelMap.values())
+		for(SocketChannelDriver socketChannelDriver : this.drivers)
 		{
 			this.unregisterSelector(selector, socketChannelDriver);
 			
@@ -492,43 +513,75 @@ public class SocketChannelDataReader implements DataReader, ConnectionEventListe
 			return;
 		}
 		
-		this.removeSocketChannelDriver(dataInterface);
+		// Los eventos llegan en forma asíncrona: una desconexión puede ser parte de una reconexión
+		// (el driver sigue activo) o la desconexión final. Solo en el segundo caso se da de baja.
+		this.removeIfTerminated(dataInterface);
 	}
-
-	private void removeSocketChannelDriver(DataInterface dataInterface)
+	
+	private void removeIfTerminated(DataInterface dataInterface)
 	{
 		if(dataInterface instanceof SocketChannelDriver)
 		{
 			SocketChannelDriver socketChannelDriver = (SocketChannelDriver)dataInterface;
 			
-			this.threadNameUpdated.set(false);
-			
-			this.channelMap.remove(socketChannelDriver.getSocketChannel());
-			
-			try
+			if(socketChannelDriver.isStopping() || socketChannelDriver.isShuttingDown())
 			{
-				this.unregisterSelector(socketChannelDriver);
-			}
-			catch(CommunicationException e)
-			{
-				LOGGER.error(e);
+				this.removeDriver(socketChannelDriver);
 			}
 		}
 	}
 	
 	/**
-	 * Unregisters the given {@link SocketChannelDriver}'s socket channel from its associated selector.
-	 * This method retrieves the current selector and proceeds to unregister the socket channel, 
-	 * typically in response to a disconnection or during the shutdown process.
-	 * 
-	 * @param socketChannelDriver The {@link SocketChannelDriver} whose socket channel is to be unregistered.
-	 * @throws CommunicationException if an error occurs while retrieving the selector.
+	 * Registra el canal actual del driver en el selector, con el driver como attachment.
+	 * Lo llama el propio {@link SocketChannelDriver} al conectar o reconectar. Es idempotente.
+	 *
+	 * @param socketChannelDriver el driver cuyo canal se registra.
+	 * @throws CommunicationException si el canal no se pudo registrar.
 	 */
-	private void unregisterSelector(SocketChannelDriver socketChannelDriver) throws CommunicationException
+	public void registerChannel(SocketChannelDriver socketChannelDriver) throws CommunicationException
 	{
-		Selector selector = this.getSelector();
+		if(this.shuttingDown || this.stopping)
+		{
+			return;
+		}
 		
-		this.unregisterSelector(selector, socketChannelDriver);
+		this.drivers.add(socketChannelDriver);
+		
+		this.threadNameUpdated.set(false);
+		
+		this.registerSelector(socketChannelDriver);
+	}
+	
+	/**
+	 * Saca el canal actual del driver del selector, sin dar de baja al driver (por ejemplo, antes de
+	 * cerrarlo para reconectar).
+	 *
+	 * @param socketChannelDriver el driver cuyo canal se quita.
+	 */
+	public void unregisterChannel(SocketChannelDriver socketChannelDriver)
+	{
+		Selector selector = this.selector;
+		
+		if(selector != null)
+		{
+			this.unregisterSelector(selector, socketChannelDriver);
+		}
+	}
+	
+	/**
+	 * Da de baja al driver: se quita su canal del selector y el lector deja de esperarlo. Si no quedan
+	 * drivers, el hilo de lectura termina.
+	 *
+	 * @param socketChannelDriver el driver a dar de baja.
+	 */
+	public void removeDriver(SocketChannelDriver socketChannelDriver)
+	{
+		this.unregisterChannel(socketChannelDriver);
+		
+		if(this.drivers.remove(socketChannelDriver))
+		{
+			this.threadNameUpdated.set(false);
+		}
 	}
 	
 	/**
@@ -542,7 +595,7 @@ public class SocketChannelDataReader implements DataReader, ConnectionEventListe
 	{
 		SocketChannel socketChannel = socketChannelDriver.getSocketChannel();
 		
-		if(selector != null)
+		if(selector != null && socketChannel != null)
 		{
 			SelectionKey selectorKey = socketChannel.keyFor(selector);
 			
@@ -563,9 +616,19 @@ public class SocketChannelDataReader implements DataReader, ConnectionEventListe
 		
 		if(dataInterface instanceof SocketChannelDriver)
 		{
+			SocketChannelDriver socketChannelDriver = (SocketChannelDriver)dataInterface;
+			
+			// Normalmente el driver ya registró su canal en forma sincrónica; esto cubre lectores
+			// que no están asociados al driver con setDataReader. Si el canal ya cambió o se cerró,
+			// no hay nada que hacer.
+			if(!this.drivers.contains(socketChannelDriver) || !socketChannelDriver.isConnected())
+			{
+				return;
+			}
+			
 			try
 			{
-				this.registerSelector((SocketChannelDriver)dataInterface);
+				this.registerSelector(socketChannelDriver);
 			}
 			catch(CommunicationException e)
 			{
@@ -590,6 +653,11 @@ public class SocketChannelDataReader implements DataReader, ConnectionEventListe
 		
 		SocketChannel socketChannel = socketChannelDriver.getSocketChannel();
 		
+		if(socketChannel == null || !socketChannel.isOpen())
+		{
+			return;
+		}
+		
 		try
 		{
 			if(socketChannel.isBlocking())
@@ -607,9 +675,9 @@ public class SocketChannelDataReader implements DataReader, ConnectionEventListe
 		
 		try
 		{
-			socketChannel.register(selector, SelectionKey.OP_READ);
+			socketChannel.register(selector, SelectionKey.OP_READ, socketChannelDriver);
 		}
-		catch(IOException e)
+		catch(IOException | CancelledKeyException e)
 		{
 			String errorMessage = MessageUtil.getMessage(Messages.OPENING_SELECTOR_ERROR, socketChannelDriver.getDynamicStringIdentifier());
 			
@@ -635,7 +703,7 @@ public class SocketChannelDataReader implements DataReader, ConnectionEventListe
 		
 		LOGGER.debug(errorMessage, throwable);
 		
-		this.removeSocketChannelDriver(dataInterface);
+		this.removeIfTerminated(dataInterface);
 	}
 	
 	@Override

@@ -51,11 +51,16 @@ public class SocketDriver implements DataCommunicator
 	private ClientSocketConfiguration configurationValues;
 	private final CopyOnWriteArraySet<DataListener> dataListeners = new CopyOnWriteArraySet<>();
 	private final CopyOnWriteArraySet<ConnectionEventListener> connectionEventListeners = new CopyOnWriteArraySet<>();
-	private final ExecutorService executorService = Executors.newFixedThreadPool(Values.Constants.SOCKET_LISTENERS_THREAD_POOL_SIZE, new NamedThreadFactory(LISTENERS_THREAD_NAME));
+	/**
+	 * Un solo hilo para notificar a los listeners, para que los eventos (en particular las porciones
+	 * de datos recibidos) se entreguen en el orden en que ocurrieron.
+	 */
+	private final ExecutorService executorService = Executors.newSingleThreadExecutor(new NamedThreadFactory(LISTENERS_THREAD_NAME));
 	private final ReentrantLock socketLock = new ReentrantLock();
 	private volatile boolean shuttingDown = false;
 	private volatile boolean stopping = false;
 	private volatile boolean connected = false;
+	private final Object closeMonitor = new Object();
 	private byte[] readBuffer;
 	private volatile DataReader dataReader;
 	private int pollDelayMS = Values.Defaults.POLL_DELAY_MS;
@@ -366,6 +371,8 @@ public class SocketDriver implements DataCommunicator
 			throw exception;
 		}
 		
+		Socket current = null;
+		
 		this.socketLock.lock();
 		
 		try
@@ -381,7 +388,9 @@ public class SocketDriver implements DataCommunicator
 				throw exception;
 			}
 			
-			InputStream inputStream = this.socket.getInputStream();
+			current = this.socket;
+			
+			InputStream inputStream = current.getInputStream();
 			
 			byte[] dataBuffer = this.getReadBuffer();
 			
@@ -389,11 +398,18 @@ public class SocketDriver implements DataCommunicator
 			
 			if(bytesRead == -1)
 			{
+				if(this.closedByAnotherCall(current))
+				{
+					return new byte[]{};
+				}
+				
 				String errorMessage = MessageUtil.getMessage(Messages.END_OF_STREAM_REACHED, this.getDynamicStringIdentifier());
 				
 				ConnectionClosedException exception = new ConnectionClosedException(errorMessage);
 				
 				this.informOnReceivingError(exception);
+				
+				this.closeAfterConnectionLoss(current);
 				
 				throw exception;
 			}
@@ -419,11 +435,18 @@ public class SocketDriver implements DataCommunicator
 		}
 		catch(IOException e)
 		{
+			if(this.closedByAnotherCall(current))
+			{
+				return new byte[]{};
+			}
+			
 			String errorMessage = MessageUtil.getMessage(Messages.FAILED_TO_RECEIVE_DATA_ERROR, this.getDynamicStringIdentifier());
 			
 			CommunicationException exception = new CommunicationException(errorMessage, e);
 			
 			this.informOnReceivingError(exception);
+			
+			this.closeAfterConnectionLoss(current);
 			
 			throw exception;
 		}
@@ -440,6 +463,29 @@ public class SocketDriver implements DataCommunicator
 		}
 		
 		return new byte[]{};
+	}
+	
+	/**
+	 * Indica si el socket leído ya no es el actual o ya fue cerrado por otro llamado ({@link #requestReconnect()},
+	 * {@link #disconnect()} o {@link #shutdown()}): en ese caso el error de lectura es consecuencia de ese
+	 * cierre y no se informa.
+	 */
+	private boolean closedByAnotherCall(Socket current)
+	{
+		return current != this.socket || !this.connected || this.stopping || this.shuttingDown;
+	}
+	
+	/**
+	 * Cierra la conexión cuando el otro extremo la cortó o la lectura falló. Si el driver puede reconectar,
+	 * cierra solo el socket y el driver queda a la espera de {@link #requestReconnect()} o
+	 * {@link #disconnect()}; si no, conserva el comportamiento anterior (el lector termina y desconecta).
+	 */
+	private void closeAfterConnectionLoss(Socket current)
+	{
+		if(this.supportsReconnect())
+		{
+			this.closeCurrentSocket(current);
+		}
 	}
 	
 	/**
@@ -576,36 +622,7 @@ public class SocketDriver implements DataCommunicator
 				this.socket = new Socket();
 			}
 			
-			String address = this.configurationValues.getValue(Values.VariableNames.REMOTE_ADDRESS);
-			int port = this.configurationValues.getValue(Values.VariableNames.REMOTE_PORT);
-			int connectionTimeoutMS = this.configurationValues.getValue(Values.VariableNames.CONNECTION_TIMEOUT_MS);
-			String localAddress = this.configurationValues.getValue(Values.VariableNames.LOCAL_ADDRESS);
-			Integer localPort = this.configurationValues.getValue(Values.VariableNames.LOCAL_PORT);
-			
-			if(localAddress != null || localPort != null)
-			{
-				try
-				{
-					localAddress = localAddress != null ? localAddress : "0.0.0.0";
-					localPort = localPort != null ? localPort : 0;
-					
-					this.socket.bind(new InetSocketAddress(localAddress, localPort));
-				}
-				catch(IOException e)
-				{
-					String errorMessage = MessageUtil.getMessage(Messages.BINDING_ERROR, this.configurationValues.toString());
-					
-					CommunicationException exception = new CommunicationException(errorMessage, e);
-					
-					this.informOnConnectError(exception);
-					
-					this.stopping = true;
-					
-					throw exception;
-				}
-			}
-			
-			this.waitConnection(new InetSocketAddress(address, port), connectionTimeoutMS);
+			this.openSocket();
 			
 			this.getDynamicStringIdentifier();
 			
@@ -666,86 +683,78 @@ public class SocketDriver implements DataCommunicator
 		return this.connect(configurationValues);
 	}
 	
+	/**
+	 * {@inheritDoc}
+	 * <p>
+	 * Cierra el socket actual y abre uno nuevo con la misma configuración. Los listeners reciben
+	 * {@code onDisconnect} y luego {@code onConnect} (o {@code onConnectError} si falla). El driver sigue
+	 * usable después de una reconexión fallida: se puede volver a intentar. Solo {@link #disconnect()} y
+	 * {@link #shutdown()} terminan el driver.
+	 * </p>
+	 * <p>
+	 * El socket viejo se cierra antes de tomar {@code socketLock}: así se desbloquea un {@link #readData()}
+	 * que esté esperando datos con el lock tomado.
+	 * </p>
+	 *
+	 * @since 2.2.0
+	 */
 	@Override
-	public DataInterface requestReconnect() throws CommunicationException
+	public SocketDriver requestReconnect() throws CommunicationException
 	{
-		//FIXME corregir funcionalidad.
-		/*
+		if(this.shuttingDown)
+		{
+			String methodName = "SocketDriver SocketDriver::requestReconnect()";
+			
+			String errorMessage = MessageUtil.getMessage(Messages.TASK_SHUTDOWN_ERROR, methodName);
+			
+			throw new CommunicationException(errorMessage);
+		}
+		
+		if(this.stopping)
+		{
+			String errorMessage = MessageUtil.getMessage(Messages.RECONNECT_AFTER_DISCONNECT_ERROR, this.getDynamicStringIdentifier());
+			
+			throw new CommunicationException(errorMessage);
+		}
+		
+		if(!this.supportsReconnect())
+		{
+			String methodName = "SocketDriver SocketDriver::requestReconnect()";
+			
+			String errorMessage = MessageUtil.getMessage(Messages.NULL_VALUES_NOT_ALLOWED_ERROR, methodName);
+			
+			throw new CommunicationException(errorMessage);
+		}
+		
+		this.closeCurrentSocket(this.socket);
+		
 		this.socketLock.lock();
 		
 		try
 		{
-			boolean socketClosed = false;
-			
-			IOException suppressedException = null;
-			
-			try
+			if(this.stopping || this.shuttingDown)
 			{
-				try
-				{
-					this.socket.shutdownOutput();
-					this.socket.shutdownInput();
-				}
-				catch(IOException e)
-				{
-					suppressedException = e;
-				}
+				String errorMessage = MessageUtil.getMessage(Messages.RECONNECT_AFTER_DISCONNECT_ERROR, this.getDynamicStringIdentifier());
 				
-				this.socket.close();
-			}
-			catch(IOException e)
-			{
-				if(suppressedException != null)
-				{
-					e.addSuppressed(suppressedException);
-				}
-				
-				String errorMessage = MessageUtil.getMessage(Messages.DISCONNECTION_ERROR, this.getDynamicStringIdentifier());
-				
-				CommunicationException exception = new CommunicationException(errorMessage, e);
-				
-				this.informOnDisconnectError(exception);
-				
-				throw exception;
-			}
-			
-			if(socketClosed)
-			{
-				this.informOnDisconnect();
+				throw new CommunicationException(errorMessage);
 			}
 			
 			this.socket = new Socket();
 			
-			String address = this.configurationValues.getValue(Values.VariableNames.REMOTE_ADDRESS);
-			int port = this.configurationValues.getValue(Values.VariableNames.REMOTE_PORT);
-			int connectionTimeoutMS = this.configurationValues.getValue(Values.VariableNames.CONNECTION_TIMEOUT_MS);
-			String localAddress = this.configurationValues.getValue(Values.VariableNames.LOCAL_ADDRESS);
-			Integer localPort = this.configurationValues.getValue(Values.VariableNames.LOCAL_PORT);
-			
-			if(localAddress != null || localPort != null)
+			try
 			{
-				try
-				{
-					localAddress = localAddress != null ? localAddress : "0.0.0.0";
-					localPort = localPort != null ? localPort : 0;
-					
-					this.socket.bind(new InetSocketAddress(localAddress, localPort));
-				}
-				catch(IOException e)
-				{
-					String errorMessage = MessageUtil.getMessage(Messages.BINDING_ERROR, this.configurationValues.toString());
-					
-					CommunicationException exception = new CommunicationException(errorMessage, e);
-					
-					this.informOnConnectError(exception);
-					
-					this.stopping = true;
-					
-					throw exception;
-				}
+				this.openSocket();
 			}
-			
-			this.waitConnection(new InetSocketAddress(address, port), connectionTimeoutMS);
+			catch(CommunicationException e)
+			{
+				this.connected = false;
+				
+				this.closeQuietly(this.socket);
+				
+				this.informOnConnectError(e);
+				
+				throw e;
+			}
 			
 			this.stringIdentifier = null;
 			
@@ -757,8 +766,100 @@ public class SocketDriver implements DataCommunicator
 		{
 			this.socketLock.unlock();
 		}
-		*/
+		
 		return this;
+	}
+	
+	/**
+	 * Indica si el driver puede reabrir la conexión: hace falta una configuración con dirección remota
+	 * (un driver creado sobre un socket ya aceptado, sin configuración, mantiene el comportamiento anterior).
+	 *
+	 * @since 2.2.0
+	 */
+	@Override
+	public boolean supportsReconnect()
+	{
+		ClientSocketConfiguration configuration = this.configurationValues;
+		
+		return configuration != null && configuration.getValue(Values.VariableNames.REMOTE_ADDRESS) != null;
+	}
+	
+	/**
+	 * Hace el bind (si está configurado) y la conexión de {@code this.socket}. Debe llamarse con
+	 * {@code socketLock} tomado.
+	 *
+	 * @throws CommunicationException si falla el bind o la conexión.
+	 */
+	private void openSocket() throws CommunicationException
+	{
+		String address = this.configurationValues.getValue(Values.VariableNames.REMOTE_ADDRESS);
+		int port = this.configurationValues.getValue(Values.VariableNames.REMOTE_PORT);
+		int connectionTimeoutMS = this.configurationValues.getValue(Values.VariableNames.CONNECTION_TIMEOUT_MS);
+		String localAddress = this.configurationValues.getValue(Values.VariableNames.LOCAL_ADDRESS);
+		Integer localPort = this.configurationValues.getValue(Values.VariableNames.LOCAL_PORT);
+		
+		if(localAddress != null || localPort != null)
+		{
+			try
+			{
+				localAddress = localAddress != null ? localAddress : "0.0.0.0";
+				localPort = localPort != null ? localPort : 0;
+				
+				this.socket.bind(new InetSocketAddress(localAddress, localPort));
+			}
+			catch(IOException e)
+			{
+				String errorMessage = MessageUtil.getMessage(Messages.BINDING_ERROR, this.configurationValues.toString());
+				
+				throw new CommunicationException(errorMessage, e);
+			}
+		}
+		
+		this.waitConnection(new InetSocketAddress(address, port), connectionTimeoutMS);
+	}
+	
+	/**
+	 * Cierra el socket indicado si sigue siendo el actual y estaba conectado, y avisa {@code onDisconnect}.
+	 * No termina el driver (no marca {@code stopping}) ni quita el shutdown hook: se usa al reconectar y
+	 * cuando el otro extremo corta la conexión. No toma {@code socketLock}.
+	 *
+	 * @param current el socket que el llamador vio como actual.
+	 * @return {@code true} si este llamado cerró la conexión.
+	 */
+	private boolean closeCurrentSocket(Socket current)
+	{
+		synchronized(this.closeMonitor)
+		{
+			if(current == null || current != this.socket || !this.connected)
+			{
+				return false;
+			}
+			
+			this.connected = false;
+		}
+		
+		this.closeQuietly(current);
+		
+		this.informOnDisconnect();
+		
+		return true;
+	}
+	
+	private void closeQuietly(Socket socket)
+	{
+		if(socket == null)
+		{
+			return;
+		}
+		
+		try
+		{
+			socket.close();
+		}
+		catch(IOException e)
+		{
+			this.informOnDisconnectError(e);
+		}
 	}
 	
 	/**
@@ -857,6 +958,10 @@ public class SocketDriver implements DataCommunicator
 		}
 		finally
 		{
+			// Si la conexión ya se había cerrado (corte remoto o reconexión), el cierre de arriba no quita
+			// el hook: quitarlo siempre para no retener el driver en la JVM.
+			this.removeShutdownHook();
+			
 			this.socketLock.unlock();
 		}
 		
