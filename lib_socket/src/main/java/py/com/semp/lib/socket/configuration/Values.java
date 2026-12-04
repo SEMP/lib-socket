@@ -17,7 +17,11 @@ public interface Values
 		//Integer values
 		/**
 		 * The size of the thread pool used to inform the socket listeners of the events.
+		 *
+		 * @deprecated desde 2.2.0 los drivers notifican con un solo hilo para preservar el orden de
+		 * los eventos; la constante se conserva solo por compatibilidad.
 		 */
+		@Deprecated(since = "2.2.0")
 		public static final int SOCKET_LISTENERS_THREAD_POOL_SIZE = 10;
 		
 		//String values
